@@ -743,7 +743,7 @@ class PreparationConfig(BasePreparationConfig):
                     roce_chain=self.roce_chain,
                 ),
                 tiered_offload=self.tiered_moe_offload.enabled,
-                trellismx=self.trellismx_sidecar_sha256 is not None,
+                trellismx=(self.trellismx_sidecar_sha256 is not None or self.bvt_tp_degree is not None),
                 dcp=self.dcp,
                 dcp_degree=self.dcp_degree if self.dcp else None,
                 speculative_graph_budget=int(

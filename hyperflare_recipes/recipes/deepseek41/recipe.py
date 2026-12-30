@@ -1092,7 +1092,11 @@ def _inspect_trellismx_replacement(metadata: Path, replacement: Checkpoint) -> C
             ranks=_rank_costs_table(3_043_840, low_overhead_worlds=(1, 2)),
             plain_ranks=_rank_costs_table(2_841_088, low_overhead_worlds=(1, 2)),
         )
-        return DeepSeek41Checkpoint(**base_fields, bvt_tp_degree=int(bvt_src.tp_degree))
+        return DeepSeek41Checkpoint(
+            **base_fields,
+            bvt_tp_degree=int(bvt_src.tp_degree),
+            trellismx_sidecar_bytes=int(bvt_total_bytes),
+        )
     from .trellismx import resolve_trellismx_source
 
     source = resolve_trellismx_source(metadata)
