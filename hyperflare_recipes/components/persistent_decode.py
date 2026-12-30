@@ -523,8 +523,6 @@ def _inspect_trellismx_p8(
     except Exception:
         return None
     p8_moe = attachment.runtime
-    if not (bool(getattr(p8_moe, "full_coupled", False)) and bool(getattr(p8_moe, "deterministic_output", False))):
-        return None
     if hidden_size % 512 != 0:
         return None
     contract = attachment.contract
@@ -536,6 +534,22 @@ def _inspect_trellismx_p8(
         return None
 
     spec = attachment.program_spec()
+    # Native Pure-CuTeDSL BVT v3.2 / v3.3 / HYB-INT8 (bvt_pair_e4m3_v1, bvt_pair_int8_v1) path:
+    # PreFfn emits H128+K32_PERM directly (bvt5_int8_h128 or bvt32_h128) and PostFfn runs v9_direct_fp16.
+    if bool(getattr(spec, "is_bvt33_pair8k", False)) or bool(getattr(spec, "is_bvt32", False)):
+        if not bool(getattr(p8_moe, "apply_h128_in", True)):
+            return None
+        if bool(getattr(p8_moe, "w2_output_h512_fused", False)):
+            return None
+        if int(tokens) > int(getattr(p8_moe, "regime1_max_m", 1024)):
+            return None
+        alpha = str(getattr(p8_moe, "alphabet", getattr(spec, "alphabet", "e4m3")))
+        p8_input_mode = "bvt5_int8_h128" if alpha == "int8" else "bvt32_h128"
+        return (p8_input_mode, 0, True, None, attachment)
+
+    if not (bool(getattr(p8_moe, "full_coupled", False)) and bool(getattr(p8_moe, "deterministic_output", False))):
+        return None
+
     direct_tokens = _direct_tokens(spec)
     p8_query = TrellisMxP8Query(
         backend=attachment.backend.identity,
@@ -1747,6 +1761,7 @@ class PreparedPersistentDecodeLayer:
             "rank": self.rank,
             "max_tokens": self.compile_max_tokens,
             "fp16_route_output": self.fp16_route_output,
+            "v9_direct_fp16": self.p8_input_mode in ("bvt32_h128", "bvt5_int8_h128"),
             "transport": mlp_transport,
             "wire_mode": mlp_wire,
             "epilogue_mode": self.epilogue_mode,
@@ -1967,7 +1982,16 @@ class PreparedPersistentDecodeLayer:
                     from b12x.moe._shared.p8.plan import launch_spec
 
                     factory = p8_att.programs[0]
-                    p8_spec = launch_spec(p8_att.program_spec(), eff_p8)
+                    raw_spec = p8_att.program_spec()
+                    p8_spec = (
+                        raw_spec
+                        if (
+                            getattr(raw_spec, "is_v9_e2m1", False)
+                            or getattr(raw_spec, "is_bvt33_pair8k", False)
+                            or getattr(raw_spec, "is_bvt32", False)
+                        )
+                        else launch_spec(raw_spec, eff_p8)
+                    )
                     programs = CompileJob.create(
                         factory, p8_spec, int(self.max_tokens), int(ordinal)
                     ).invoke()
