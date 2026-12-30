@@ -630,7 +630,11 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
 
     @property
     def block_size(self):
-        if getattr(self.config, "is_exl3", False):
+        if (
+            getattr(self.config, "is_exl3", False)
+            or self._bvt_source is not None
+            or self.config.quantization.get("quant_method") == "bvt"
+        ):
             return 32
         return super().block_size
 

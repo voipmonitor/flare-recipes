@@ -3762,7 +3762,9 @@ def _prepare_rank_impl(
             release_unused()
             torch.cuda.empty_cache()
 
-        is_trellismx = _is_resident_trellismx(tmx_source, config.tiered_moe_offload)
+        is_trellismx = _is_resident_trellismx(tmx_source, config.tiered_moe_offload) or (
+            config.bvt_tp_degree is not None and not config.tiered_moe_offload.enabled
+        )
         growth_scope = _tuning_growth_scope(
             device, is_exl3=weights.config.is_exl3, world_size=shard.world_size,
             is_trellismx=is_trellismx,
