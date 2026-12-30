@@ -1002,7 +1002,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     policy = plan.parameters.resolve_policy(
         param_ctx,
         world_size=plan.world_size,
-        trellismx=(tmx_source is not None),
+        trellismx=(tmx_source is not None or getattr(plan.checkpoint, "bvt_tp_degree", None) is not None),
         is_sm121=is_sm121,
         is_roce=(
             is_dcp_roce_topology(
