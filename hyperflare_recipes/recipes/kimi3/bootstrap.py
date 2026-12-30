@@ -482,7 +482,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
         grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame, shard=shard)
         coordinator = CollectivePreparation(group)
-        is_exl3 = weights.config.text.get("quantization_config", {}).get("quant_method") == "exl3"
+        is_exl3 = weights.config.text.get("quantization_config", {}).get("quant_method") in ("exl3", "bvt")
         # Prefill activations reduce in chunks of the rows decode and verification already need a channel for: a
         # channel sized for whole prefill chunks would stage 448 MiB per rank for 4096 rows. With row-sharded
         # prefill at TP16, the 2048-row island channel serves hidden RS/AG, expert RS/A2A, and paired route gathers.

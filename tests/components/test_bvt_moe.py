@@ -497,3 +497,200 @@ def test_hyb_int8_contract_and_metadata_propagation(tmp_path: Path) -> None:
                 },
             }
         )
+
+
+def test_kimi31_bvt_pair_int8_config_and_detection(tmp_path: Path) -> None:
+    from ignition.declaration import Checkpoint
+    from ignition.parameters import ParameterContext
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.kimi3.config import ModelConfig as KimiModelConfig
+    from hyperflare_recipes.recipes.kimi3.recipe import (
+        Kimi3Checkpoint,
+        Kimi3Parameters,
+        _NATIVE_CHECKPOINT,
+        _inspect_replacement,
+    )
+
+    full_layers = [4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 93]
+    kda_layers = [i for i in range(1, 94) if i not in full_layers]
+    kimi_raw = {
+        "model_type": "kimi_k31",
+        "architectures": ["KimiK31ForConditionalGeneration"],
+        "media_placeholder_token_id": 163605,
+        "image_placeholder": "<|kimi_image_placeholder|>",
+        "vision_config": {
+            "vt_hidden_size": 1024,
+            "vt_intermediate_size": 4096,
+            "vt_num_attention_heads": 12,
+            "vt_num_hidden_layers": 27,
+            "qkv_hidden_size": 1536,
+            "patch_size": 14,
+            "norm_type": "rmsnorm",
+            "mlp_type": "mlp2",
+            "activation_func": "gelu_pytorch_tanh",
+            "attn_bias": False,
+            "linear_bias": False,
+            "patch_embed_proj_bias": False,
+            "init_pos_emb_height": 64,
+            "init_pos_emb_width": 64,
+            "init_pos_emb_time": 4,
+            "pos_emb_type": "divided_fixed",
+            "pos_emb_interpolation_mode": "bilinear",
+            "merge_kernel_size": [2, 2],
+            "merge_type": "sd2_tpool",
+            "mm_projector_type": "patchmergerv2",
+            "mm_hidden_size": 1024,
+            "text_hidden_size": 7168,
+            "projector_hidden_act": "gelu",
+            "projector_ln_eps": 1e-5,
+        },
+        "text_config": {
+            "model_type": "kimi_linear",
+            "hidden_act": "situ",
+            "activation_situ_beta": 4.0,
+            "activation_situ_linear_beta": 25.0,
+            "mla_use_nope": True,
+            "mla_use_output_gate": True,
+            "latent_moe_use_norm": True,
+            "moe_renormalize": True,
+            "moe_router_activation_func": "sigmoid",
+            "num_expert_group": 1,
+            "topk_group": 1,
+            "topk_method": "noaux_tc",
+            "moe_layer_freq": 1,
+            "num_nextn_predict_layers": 0,
+            "tie_word_embeddings": False,
+            "hidden_size": 7168,
+            "vocab_size": 163840,
+            "num_hidden_layers": 93,
+            "first_k_dense_replace": 1,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 64,
+            "intermediate_size": 33792,
+            "moe_intermediate_size": 3072,
+            "routed_expert_hidden_size": 3584,
+            "num_experts": 896,
+            "num_shared_experts": 2,
+            "num_experts_per_token": 16,
+            "q_lora_rank": 1536,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 128,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 128,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 50000.0,
+            "scoring_func": "sigmoid",
+            "routed_scaling_factor": 2.827,
+            "attn_res_block_size": 12,
+            "linear_attn_config": {
+                "head_dim": 128,
+                "num_heads": 64,
+                "short_conv_kernel_size": 4,
+                "use_full_rank_gate": True,
+                "gate_lower_bound": -5.0,
+                "kda_layers": kda_layers,
+                "full_attn_layers": full_layers,
+            },
+            "dsa_config": {
+                "index_num_heads": 32,
+                "index_head_dim": 128,
+                "index_topk": 2048,
+                "index_rope_dim": 0,
+                "index_k_norm_type": "layernorm",
+                "index_topk_freq": 1,
+                "index_skip_topk_offset": 1,
+                "dsa_layers": full_layers,
+            },
+            "quantization_config": {
+                "quant_method": "bvt",
+                "codec_contract": "bvt_pair_int8_v1",
+                "format": "bvt_v5_n32k64",
+                "codebook": "hyb_int8",
+                "alphabet": "int8",
+                "tp_degree": 8,
+                "bvt_manifest": "bvt_manifest.json",
+            },
+        },
+    }
+    mc = KimiModelConfig.from_dict(kimi_raw)
+    for ws in (8, 16):
+        mc.validate_shard(TensorParallelShard(rank=0, world_size=ws))
+    assert mc.projection_format("language_model.model.layers.1.block_sparse_moe.experts.0.w1") == "bvt"
+    assert mc.projection_format("language_model.model.layers.1.block_sparse_moe.shared_experts.gate_proj") == "bf16"
+
+    root = tmp_path / "kimi31_bvt5"
+    root.mkdir()
+    (root / "config.json").write_text(json.dumps(kimi_raw), encoding="utf-8")
+    (root / "base.safetensors").write_bytes(b"1" * 512)
+    (root / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"language_model.model.embed_tokens.weight": "base.safetensors"}}),
+        encoding="utf-8",
+    )
+    shards = []
+    for li in (1, 2):
+        for rk in range(8):
+            fname = f"bvt_l{li:02d}_r{rk}.safetensors"
+            (root / fname).write_bytes(b"0" * 256)
+            shards.append(
+                {
+                    "layer": li,
+                    "rank": rk,
+                    "file": fname,
+                    "key_mapping": {
+                        k: k
+                        for k in (
+                            "w1_codes",
+                            "w1_expert_offsets",
+                            "w1_expert_rates",
+                            "w1_row_scales",
+                            "w2_codes",
+                            "w2_expert_offsets",
+                            "w2_expert_rates",
+                            "w2_row_scales",
+                            "pair8k_lut_u16",
+                        )
+                    },
+                    "meta": {
+                        "activation": "situ",
+                        "byte_ledger": {"total_resident_bytes": 2048, "lut_bytes": 8192},
+                    },
+                }
+            )
+    manifest = {
+        "schema": "bvt_hf_standalone_v1",
+        "codec_contract": "bvt_pair_int8_v1",
+        "format": "bvt_v5_n32k64",
+        "codebook": "hyb_int8",
+        "alphabet": "int8",
+        "activation": "situ",
+        "activation_quant": "per_token_int8",
+        "tp_degree": 8,
+        "layers": [1, 2],
+        "ranks": list(range(8)),
+        "shards": shards,
+    }
+    (root / "bvt_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    src = detect_bvt_checkpoint(root, expected_layers=(1, 2), world_size=8)
+    assert src is not None
+    assert src.codec_contract == "bvt_pair_int8_v1"
+    assert src.tp_degree == 8
+    assert src.manifest_defaults.get("activation") == "situ"
+
+    rep = Checkpoint(
+        alias="kimi31-bvt5-test",
+        repository=str(root),
+        revision="local",
+        architecture="KimiK31ForConditionalGeneration",
+        stored_bytes=512,
+        device_bytes=512,
+        draft_bytes=1024,
+    )
+    inspected = _inspect_replacement(root, rep, native=_NATIVE_CHECKPOINT)
+    assert isinstance(inspected, Kimi3Checkpoint)
+    assert inspected.bvt_tp_degree == 8
+    assert inspected.stored_bytes == 512 + 16 * 256
+    assert inspected.device_bytes == 512 + 16 * (2048 + 8192) + 1024
+    params = Kimi3Parameters()
+    ctx = ParameterContext(checkpoint=inspected, gpus=(), root=params)
+    assert params.filter_world_sizes((4, 8, 16), ctx) == (8,)

@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from functools import partial
 import json
 from pathlib import Path
@@ -33,6 +33,13 @@ from hyperflare_recipes.parameters import (
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
 )
+
+
+@dataclass(frozen=True)
+class Kimi3Checkpoint(Checkpoint):
+    """Kimi K3/K3.1 checkpoint carrying optional BVT pre-sharded TP metadata."""
+
+    bvt_tp_degree: int | None = None
 
 
 @dataclass(frozen=True)
@@ -97,6 +104,9 @@ class Kimi3Parameters(RecipeParameters):
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
+        bvt_tp = getattr(context.checkpoint, "bvt_tp_degree", None)
+        if bvt_tp is not None:
+            sizes = tuple(size for size in sizes if size == int(bvt_tp))
         if self.row_shard_prefill:
             sizes = tuple(size for size in sizes if size in self.row_shard_prefill_world_sizes)
         return sizes
@@ -238,7 +248,8 @@ def _exl3_scope_savings_for(checkpoint: Checkpoint) -> dict[str, int]:
     repo_path = Path(checkpoint.repository)
     if repo_path.is_dir():
         raw = _checkpoint_config(repo_path)
-        if _exl3_quantization(raw) is not None:
+        quant = raw.get("text_config", {}).get("quantization_config", {})
+        if _exl3_quantization(raw) is not None or (isinstance(quant, dict) and quant.get("quant_method") == "bvt"):
             savings = _exl3_mxfp8_savings(raw)
             _EXL3_SCOPE_SAVINGS[key] = savings
             return savings
@@ -274,6 +285,45 @@ def _mxfp4_storage(metadata: Path, repository: str, raw: dict) -> tuple[bool, in
 def _inspect_replacement(metadata: Path, replacement: Checkpoint, *, native: Checkpoint) -> Checkpoint:
     """Estimate target weights from their on-disk encoding; the draft is a separate checkpoint."""
     raw = _checkpoint_config(metadata)
+    from hyperflare_recipes.components.bvt_moe import (
+        detect_bvt_checkpoint,
+        estimate_bvt_rank_bytes,
+    )
+
+    bvt_src = detect_bvt_checkpoint(metadata)
+    if bvt_src is not None:
+        bvt_total_bytes = sum(
+            estimate_bvt_rank_bytes(bvt_src, rank=rk) for rk in bvt_src.ranks
+        )
+        bvt_files = {entry.file for entry in bvt_src.shards.values()}
+        index_path = metadata / "model.safetensors.index.json"
+        if index_path.is_file():
+            index_files = set(json.loads(index_path.read_text()).get("weight_map", {}).values())
+            extra_bvt_bytes = sum(
+                (metadata / name).stat().st_size for name in (bvt_files - index_files)
+            )
+            non_bvt_bytes = sum(
+                (metadata / name).stat().st_size
+                for name in (index_files - bvt_files)
+                if (metadata / name).is_file()
+            )
+            stored = replacement.stored_bytes + extra_bvt_bytes
+            device = non_bvt_bytes + bvt_total_bytes + replacement.draft_bytes
+        else:
+            bvt_disk_bytes = sum((metadata / name).stat().st_size for name in bvt_files)
+            stored = replacement.stored_bytes + bvt_disk_bytes
+            device = replacement.stored_bytes + bvt_total_bytes + replacement.draft_bytes
+        savings = _exl3_mxfp8_savings(raw)
+        _EXL3_SCOPE_SAVINGS[(replacement.repository, replacement.revision)] = savings
+        base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
+        base_fields.update(
+            stored_bytes=stored,
+            device_bytes=device,
+            mapped_host_bytes=0,
+            expansion_bytes=0,
+            scale_compressed_device_bytes={},
+        )
+        return Kimi3Checkpoint(**base_fields, bvt_tp_degree=int(bvt_src.tp_degree))
     quant = _exl3_quantization(raw)
     if quant is None:
         csf, logical = _mxfp4_storage(metadata, replacement.repository, raw)

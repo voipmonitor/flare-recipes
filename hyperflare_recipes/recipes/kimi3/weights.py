@@ -147,11 +147,20 @@ class KimiWeightLoader(DirectWeightLoader):
         self.online_mxfp8_scope = online_mxfp8_scope
         self.config.validate_shard(shard)
         self.scale_scratch = None
-        if self.config.text.get("quantization_config", {}).get("quant_method") == "exl3":
+        from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
+
+        self._bvt_source = detect_bvt_checkpoint(manifest.snapshot)
+        qmethod = self.config.text.get("quantization_config", {}).get("quant_method")
+        if qmethod == "exl3":
             expected = tuple(range(self.config.text["first_k_dense_replace"],
                                    self.config.text["num_hidden_layers"]))
             if self.exl3_manifest.geometry.moe_layer_indices != expected:
                 raise ValueError("EXL3 manifest must cover every routed-expert layer")
+        elif qmethod == "bvt":
+            expected = tuple(range(self.config.text["first_k_dense_replace"],
+                                   self.config.text["num_hidden_layers"]))
+            if self._bvt_source is None or self._bvt_source.layers != expected:
+                raise ValueError("BVT manifest must cover every routed-expert layer")
 
     def _selected_names(self):
         return {n for n in super()._selected_names() if n.startswith("language_model.")}
@@ -173,8 +182,8 @@ class KimiWeightLoader(DirectWeightLoader):
         if self.shared_columns is None:
             group, peer_storage = self.peers
             c = self.config.text
-            if c.get("quantization_config", {}).get("quant_method") == "exl3":
-                # EXL3 loads experts directly from its manifest; shared staging only serves dense column-sharded BF16 projections.
+            if c.get("quantization_config", {}).get("quant_method") in ("exl3", "bvt"):
+                # EXL3/BVT loads experts directly from its manifest; shared staging only serves dense column-sharded BF16 projections.
                 capacity = 32 << 20
             else:
                 capacity = -(-c["num_experts"] // self.shard.world_size) * fp4_down_staging_bytes(
@@ -399,6 +408,26 @@ class KimiWeightLoader(DirectWeightLoader):
                 intermediate_size=c["moe_intermediate_size"],
                 intermediate_range=shard.partition(c["moe_intermediate_size"], alignment=128),
                 activation="situ")
+            return result
+        if formats == {"bvt"}:
+            if self._bvt_source is None or index not in self._bvt_source.layers:
+                raise ValueError(f"{m}: BVT checkpoint missing routed-expert shard for layer {index}")
+            from hyperflare_recipes.components.bvt_moe import load_bvt_pair8k_layer
+
+            interval = shard.partition(c["moe_intermediate_size"], alignment=64)
+            result["experts"] = load_bvt_pair8k_layer(
+                self._bvt_source,
+                layer=index,
+                tp_rank=shard.rank,
+                world_size=shard.world_size,
+                device=self.device,
+                num_experts=c["num_experts"],
+                top_k=c["num_experts_per_token"],
+                hidden_size=c["routed_expert_hidden_size"],
+                local_intermediate_size=interval[1] - interval[0],
+                global_intermediate_size=c["moe_intermediate_size"],
+                default_swiglu_limit=0.0,
+            )
             return result
         if len(formats) != 1 or not formats <= {"mxfp4", "mxfp4_csf"}:
             raise ValueError(f"{m}: expert storage disagrees with quantization configuration")

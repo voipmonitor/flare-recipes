@@ -167,6 +167,9 @@ def detect_bvt_checkpoint(
         return None
     raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     qcfg = raw_cfg.get("quantization_config")
+    if not isinstance(qcfg, dict):
+        text_cfg = raw_cfg.get("text_config")
+        qcfg = text_cfg.get("quantization_config") if isinstance(text_cfg, dict) else None
     if not isinstance(qcfg, dict) or qcfg.get("quant_method") != "bvt":
         return None
 
@@ -387,6 +390,7 @@ def load_bvt_pair8k_layer(
         "lut_plane1_rms",
         "lut_plane1_sha256",
         "row_scale_domain",
+        "activation_quant",
         "sign_xor_mode",
         "tile_layout",
     ):

@@ -195,6 +195,9 @@ class ModelConfig:
             if (q.get("dense_format") != "bf16" or not isinstance(exl3, dict)
                     or exl3.get("manifest") != "exl3-manifest.json"):
                 raise ValueError("Kimi EXL3 requires exl3-manifest.json and BF16 retained projections")
+        elif q.get("quant_method") == "bvt":
+            if q.get("codec_contract") not in ("bvt_pair_e4m3_v1", "bvt_pair_int8_v1"):
+                raise ValueError(f"Unsupported Kimi BVT codec_contract: {q.get('codec_contract')!r}")
         else:
             if (q.get("quant_method") != "compressed-tensors" or q.get("format") != "mxfp4-pack-quantized"
                     or q.get("quantization_status") != "compressed" or q.get("kv_cache_scheme") is not None
@@ -248,6 +251,9 @@ class ModelConfig:
         if c["quantization_config"].get("quant_method") == "exl3":
             # Every rank owns complete 128-channel intermediate Hadamard blocks.
             shard.partition(c["moe_intermediate_size"], alignment=128)
+        elif c["quantization_config"].get("quant_method") == "bvt":
+            # Every rank owns complete K=64 BVT N32K64 tile columns.
+            shard.partition(c["moe_intermediate_size"], alignment=64)
         for extent, alignment in ((c["num_attention_heads"], 1),
                 (c["linear_attn_config"]["num_heads"], 1), (c["hidden_size"], 8),
                 (c["routed_expert_hidden_size"], 8), (c["moe_intermediate_size"], 32),
@@ -260,6 +266,8 @@ class ModelConfig:
         q = self.text["quantization_config"]
         if q.get("quant_method") == "exl3":
             return "exl3" if re.search(r"\.block_sparse_moe\.experts\.\d+\.w[123]$", name) else "bf16"
+        if q.get("quant_method") == "bvt":
+            return "bvt" if re.search(r"\.block_sparse_moe\.experts\.\d+\.w[123]$", name) else "bf16"
         if any(re.search(pattern[3:], name) if pattern.startswith("re:") else pattern == name for pattern in q["ignore"]):
             return "bf16"
         return "mxfp4" if q.get("weight_scale_encoding") is None else "mxfp4_csf"
