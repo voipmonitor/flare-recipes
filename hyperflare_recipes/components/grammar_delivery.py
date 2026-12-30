@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import os
+
 from ignition.components.grammar_delivery import GrammarDeliveryState
 
 
@@ -58,6 +60,12 @@ def grammar_delivery_enabled(*, shard=None) -> bool:
     """
     if shard is not None and int(shard.world_size) < 1:
         raise ValueError(f"grammar_delivery requires shard.world_size >= 1, got {shard.world_size!r}")
+    if (
+        os.environ.get("FLARE_DISABLE_MULTIRANK_GRAMMAR_DELIVERY", "0") == "1"
+        and shard is not None
+        and int(shard.world_size) > 1
+    ):
+        return False
     return True
 
 
@@ -71,7 +79,7 @@ def attach_recipe_grammar_delivery(
     readiness_interval: int | None = None,
     min_packed_rows: int = 0,
     shard=None,
-) -> GrammarDeliveryState:
+) -> GrammarDeliveryState | None:
     """Allocate and bind ``GrammarDeliveryState`` sized to a recipe's graph catalog.
 
     Derives ``max_packed_rows`` from the recipe's speculative round and packed shape
@@ -81,7 +89,8 @@ def attach_recipe_grammar_delivery(
     TP topology attaches the same ``Execution.grammar_delivery`` descriptor so
     Helios's cross-rank topology check agrees across ranks.
     """
-    grammar_delivery_enabled(shard=shard)
+    if not grammar_delivery_enabled(shard=shard):
+        return None
     max_rows = recipe_max_packed_rows(requests.capacity, config, min_packed_rows=min_packed_rows)
     return GrammarDeliveryState.attach(
         requests,
