@@ -34,9 +34,11 @@ __all__ = [
     "load_bvt_pair8k_layer",
 ]
 
-_SUPPORTED_CODEC_CONTRACTS = frozenset({"bvt_pair_e4m3_v1"})
-_SUPPORTED_PAIR8K_FORMATS = frozenset({"bvt_v33_pair8k", "bvt_v4_n32k64"})
-_SUPPORTED_PAIR8K_CODEBOOKS = frozenset({"e4m3_pair8k", "hyb_e4m3"})
+_SUPPORTED_CODEC_CONTRACTS = frozenset({"bvt_pair_e4m3_v1", "bvt_pair_int8_v1"})
+_SUPPORTED_PAIR8K_FORMATS = frozenset(
+    {"bvt_v33_pair8k", "bvt_v4_n32k64", "bvt_v5_n32k64", "bvt_v5_hyb_int8"}
+)
+_SUPPORTED_PAIR8K_CODEBOOKS = frozenset({"e4m3_pair8k", "hyb_e4m3", "hyb_int8"})
 _REQUIRED_SHARD_TENSORS = (
     "w1_codes",
     "w1_expert_offsets",
@@ -51,11 +53,18 @@ _REQUIRED_SHARD_TENSORS = (
 
 _TOP_LEVEL_META_KEYS = (
     "activation",
+    "gated",
     "clamp_scale",
     "apply_h128_in",
     "apply_h128_mid",
     "w2_output_h512_fused",
     "lut",
+    "codec_token",
+    "alphabet",
+    "lut_plane1_rms",
+    "lut_plane1_sha256",
+    "row_scale_domain",
+    "activation_quant",
     "sign_xor_mode",
     "tile_layout",
     "rate_ids",
@@ -182,7 +191,19 @@ def detect_bvt_checkpoint(
             f"codebook={codebook!r} in {manifest_path}; expected codec_contract in "
             f"{sorted(_SUPPORTED_CODEC_CONTRACTS)} or format in {sorted(_SUPPORTED_PAIR8K_FORMATS)}"
         )
-    resolved_contract = codec_contract or "bvt_pair_e4m3_v1"
+    resolved_alpha = str(
+        manifest.get("alphabet") or qcfg.get("alphabet") or ""
+    ).strip().lower()
+    if codec_contract:
+        resolved_contract = codec_contract
+    elif (
+        resolved_alpha == "int8"
+        or codebook == "hyb_int8"
+        or fmt in ("bvt_v5_n32k64", "bvt_v5_hyb_int8")
+    ):
+        resolved_contract = "bvt_pair_int8_v1"
+    else:
+        resolved_contract = "bvt_pair_e4m3_v1"
 
     tp_degree = int(manifest.get("tp_degree") or qcfg.get("tp_degree") or 0)
     if tp_degree <= 0:
@@ -242,7 +263,11 @@ def detect_bvt_checkpoint(
             manifest_defaults[key] = qcfg[key]
     lut_sha256 = str(
         manifest_lut.get("sha256")
+        or manifest_lut.get("raw_u16_sha256")
         or qcfg_lut.get("sha256")
+        or qcfg_lut.get("raw_u16_sha256")
+        or manifest.get("lut_plane1_sha256")
+        or qcfg.get("lut_plane1_sha256")
         or manifest.get("codebook_lut_sha256")
         or qcfg.get("codebook_lut_sha256")
         or manifest.get("pair8k_lut_sha256")
@@ -289,7 +314,9 @@ def estimate_bvt_rank_bytes(source: BvtCheckpointSource, *, rank: int = 0) -> in
                 lut_bytes = int(ledger["lut_bytes"])
             else:
                 lut_cfg = meta.get("lut") if isinstance(meta.get("lut"), dict) else {}
-                lut_entries = int(lut_cfg.get("lut_entries", 4096))
+                lut_entries = int(
+                    lut_cfg.get("lut_entries", lut_cfg.get("n_entries", 4096))
+                )
                 num_luts = int(lut_cfg.get("num_luts", 1))
                 lut_bytes = lut_entries * 2 * num_luts
             total += int(ledger["total_resident_bytes"]) + lut_bytes
@@ -354,10 +381,18 @@ def load_bvt_pair8k_layer(
     }
     if isinstance(raw_meta.get("lut"), dict):
         meta_str["lut"] = json.dumps(raw_meta["lut"], sort_keys=True)
-    if "sign_xor_mode" in raw_meta:
-        meta_str["sign_xor_mode"] = str(raw_meta["sign_xor_mode"])
-    if raw_meta.get("tile_layout"):
-        meta_str["tile_layout"] = str(raw_meta["tile_layout"])
+    for opt_key in (
+        "codec_token",
+        "alphabet",
+        "lut_plane1_rms",
+        "lut_plane1_sha256",
+        "row_scale_domain",
+        "sign_xor_mode",
+        "tile_layout",
+    ):
+        val = raw_meta.get(opt_key)
+        if val is not None and str(val).strip():
+            meta_str[opt_key] = str(val)
     for rate_key in ("rate_ids", "rate_k_step", "rate_s_bits"):
         if raw_meta.get(rate_key) is not None:
             val = raw_meta[rate_key]

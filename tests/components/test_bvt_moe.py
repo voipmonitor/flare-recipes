@@ -337,3 +337,163 @@ def test_top_level_manifest_defaults_propagate_to_shards(tmp_path: Path) -> None
     assert m1["lut"]["sha256"] == lut_sha
     # lut_bytes omitted in byte_ledger -> computed as 4096 * 2 * 8 = 65536 per layer.
     assert estimate_bvt_rank_bytes(src, rank=0) == (1000 + 65536) + (2000 + 65536)
+
+
+def test_hyb_int8_contract_and_metadata_propagation(tmp_path: Path) -> None:
+    root = tmp_path / "hyb_int8_ckpt"
+    root.mkdir(parents=True, exist_ok=True)
+    lut_sha = "ec42bc5c6c6898350a8e83744d0d9cb9bb51ca7fd7b904ea600035bdc7c9ba4a"
+    cfg = {
+        "model_type": "deepseek_v41",
+        "quantization_config": {
+            "quant_method": "bvt",
+            "codec_contract": "bvt_pair_int8_v1",
+            "format": "bvt_v5_n32k64",
+            "codebook": "hyb_int8",
+            "codec_token": "HYB-INT8",
+            "alphabet": "int8",
+            "row_scale_domain": "unit_rms_fp16",
+            "tile_layout": "hyb_n32k64",
+            "sign_xor_mode": "hash_msb_d2",
+            "lut_plane1_rms": "33.41075522",
+            "lut_plane1_sha256": lut_sha,
+            "tp_degree": 2,
+            "bvt_manifest": "bvt_manifest.json",
+        },
+    }
+    (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    shards = []
+    for rk in range(2):
+        fname = f"bvt_layer_03_r{rk}.safetensors"
+        (root / fname).write_bytes(b"0" * 64)
+        shards.append(
+            {
+                "layer": 3,
+                "rank": rk,
+                "file": fname,
+                "key_mapping": {
+                    k: f"l3_r{rk}.{k}"
+                    for k in (
+                        "w1_codes",
+                        "w1_expert_offsets",
+                        "w1_expert_rates",
+                        "w1_row_scales",
+                        "w2_codes",
+                        "w2_expert_offsets",
+                        "w2_expert_rates",
+                        "w2_row_scales",
+                        "codebook_lut_u16",
+                    )
+                },
+                "meta": {
+                    "byte_ledger": {"total_resident_bytes": 4096},
+                },
+            }
+        )
+    manifest = {
+        "schema": "bvt_hf_standalone_v1",
+        "codec_contract": "bvt_pair_int8_v1",
+        "format": "bvt_v5_n32k64",
+        "codebook": "hyb_int8",
+        "codec_token": "HYB-INT8",
+        "alphabet": "int8",
+        "row_scale_domain": "unit_rms_fp16",
+        "tile_layout": "hyb_n32k64",
+        "sign_xor_mode": "hash_msb_d2",
+        "rate_ids": [0, 1, 3, 5, 6, 7],
+        "rate_k_step": [3, 4, 5, 6, 7, 8],
+        "rate_s_bits": [11, 11, 11, 10, 9, 8],
+        "lut_plane1_rms": "33.41075522",
+        "lut_plane1_sha256": lut_sha,
+        "lut": {
+            "name": "P1_INT8_8K_D2",
+            "alphabet": "int8",
+            "n_entries": 4096,
+            "rms": 33.41075522,
+            "raw_u16_sha256": lut_sha,
+        },
+        "tp_degree": 2,
+        "layers": [3],
+        "ranks": [0, 1],
+        "shards": shards,
+    }
+    (root / "bvt_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    src = detect_bvt_checkpoint(root, expected_layers=(3,), world_size=2)
+    assert src is not None
+    assert src.codec_contract == "bvt_pair_int8_v1"
+    assert src.lut_sha256 == lut_sha
+    resolved = src.resolve_shard_meta(src.require_shard(3, 0))
+    assert resolved["codec_token"] == "HYB-INT8"
+    assert resolved["alphabet"] == "int8"
+    assert resolved["row_scale_domain"] == "unit_rms_fp16"
+    assert resolved["lut_plane1_rms"] == "33.41075522"
+    assert resolved["tile_layout"] == "hyb_n32k64"
+    assert resolved["sign_xor_mode"] == "hash_msb_d2"
+    assert estimate_bvt_rank_bytes(src, rank=0) == 4096 + 8192
+
+    # DeepSeek V4.1 ModelConfig.from_dict accepts both bvt_pair_e4m3_v1 and bvt_pair_int8_v1.
+    from hyperflare_recipes.recipes.deepseek41.config import ModelConfig
+
+    ds41_text = dict(
+        hidden_size=5120,
+        num_hidden_layers=40,
+        num_attention_heads=64,
+        num_key_value_heads=1,
+        head_dim=512,
+        qk_rope_head_dim=64,
+        q_lora_rank=1280,
+        o_lora_rank=1024,
+        o_groups=8,
+        vocab_size=129280,
+        moe_intermediate_size=2304,
+        n_routed_experts=384,
+        n_shared_experts=1,
+        num_experts_per_tok=6,
+        scoring_func="sqrtsoftplus",
+        index_n_heads=32,
+        index_head_dim=128,
+        index_topk=512,
+        candidate_topk_blocks=2048,
+        candidate_block_size=8,
+        hc_mult=4,
+        sliding_window=128,
+        engram_max_ngram_size=4,
+        engram_n_heads=8,
+        engram_head_dim=256,
+        compress_ratios=[0] * 2 + [2] * 18 + [1] * 20 + [0] * 3,
+        kv_source_layer_ids=[2, 8, 14, 20],
+        index_source_layer_ids=[2, 8, 14, 20, 24, 28, 32, 36],
+        candidate_source_layer_id=20,
+        num_nextn_predict_layers=3,
+        dspark_block_size=5,
+        dspark_noise_token_id=128799,
+        dspark_target_layer_ids=[37, 38, 39],
+        dspark_markov_rank=256,
+        dspark_n_routed_experts=128,
+        dspark_num_experts_per_tok=3,
+    )
+    for contract in ("bvt_pair_e4m3_v1", "bvt_pair_int8_v1"):
+        mc = ModelConfig.from_dict(
+            {
+                "model_type": "deepseek_v41",
+                "architectures": ["DeepseekV41ForCausalLM"],
+                "text_config": ds41_text,
+                "quantization_config": {
+                    "quant_method": "bvt",
+                    "codec_contract": contract,
+                },
+            }
+        )
+        assert mc.quantization["codec_contract"] == contract
+    with pytest.raises(ValueError, match="Unsupported DeepSeek V4.1 BVT codec_contract"):
+        ModelConfig.from_dict(
+            {
+                "model_type": "deepseek_v41",
+                "architectures": ["DeepseekV41ForCausalLM"],
+                "text_config": ds41_text,
+                "quantization_config": {
+                    "quant_method": "bvt",
+                    "codec_contract": "bvt_bad_v9",
+                },
+            }
+        )
