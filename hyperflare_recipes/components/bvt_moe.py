@@ -23,8 +23,9 @@ from typing import Any
 import torch
 from safetensors import safe_open
 
-from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.persistent import persistent_copy, persistent_empty
 from ignition.preparation.tensor_metadata import record_numeric_tensor
+from hyperflare_recipes.components.tiered_moe.packer import layer_transient_scope
 
 __all__ = [
     "BvtCheckpointSource",
@@ -403,58 +404,85 @@ def load_bvt_pair8k_layer(
             meta_str[rate_key] = val if isinstance(val, str) else json.dumps(val)
     clamp_val = float(raw_meta.get("clamp_scale", default_swiglu_limit))
 
-    runtime = Bvt33Pair8kNativeTPMoE(
-        cpu_tensors,
-        meta_str,
-        layer=int(layer),
-        tp_rank=int(tp_rank),
-        world_size=int(world_size),
-        device=device,
-        topk=int(top_k),
-        hidden=int(hidden_size),
-        intermediate=int(local_intermediate_size),
-        gated=gated,
-        activation=activation,
-        swiglu_limit=clamp_val,
-    )
-    runtime.sidecar_manifest_sha256 = source.manifest_sha256
-    del cpu_tensors
+    _DIRECT_PERSIST_DTYPES = {
+        "w1_codes": torch.uint8,
+        "w1_expert_offsets": torch.int64,
+        "w1_expert_rates": torch.uint8,
+        "w1_row_scales": torch.float16,
+        "w2_codes": torch.uint8,
+        "w2_expert_offsets": torch.int64,
+        "w2_expert_rates": torch.uint8,
+        "w2_row_scales": torch.float16,
+    }
+    persisted_ptrs: set[int] = set()
+    with layer_transient_scope():
+        for k, want_dtype in _DIRECT_PERSIST_DTYPES.items():
+            if k in cpu_tensors:
+                src_t = cpu_tensors.pop(k)
+                if src_t.dtype != want_dtype:
+                    src_t = src_t.to(dtype=want_dtype)
+                if not src_t.is_contiguous():
+                    src_t = src_t.contiguous()
+                pt = persistent_empty(src_t.shape, want_dtype, device)
+                pt.copy_(src_t, non_blocking=False)
+                del src_t
+                record_numeric_tensor(pt)
+                cpu_tensors[k] = pt
+                persisted_ptrs.add(int(pt.data_ptr()))
 
-    # Persist all runtime tensors into CoreStorage immediately and release transient allocations.
-    for attr in runtime.persistent_tensors:
-        old_t = getattr(runtime, attr, None)
-        if isinstance(old_t, torch.Tensor) and old_t.is_cuda:
-            pt = persistent_copy(old_t)
-            record_numeric_tensor(pt)
-            setattr(runtime, attr, pt)
-            del old_t
-    torch.cuda.empty_cache()
-
-    prepared = prepare_trellismx_bvt32_experts(
-        runtime,
-        meta_str,
-        top_k=int(top_k),
-        global_intermediate_size=int(global_intermediate_size),
-    )
-
-    impl = prepared._impl
-    rep = getattr(impl, "representation", None)
-    if rep is not None:
-        val = rep.value
-        unit_p = persistent_copy(val.w13_global_scale)
-        record_numeric_tensor(unit_p)
-        val = dataclasses.replace(val, w13_global_scale=unit_p, w2_global_scale=unit_p)
-        rep = dataclasses.replace(rep, value=val)
-        impl = dataclasses.replace(
-            impl,
-            a1_gscale=unit_p,
-            a2_gscale=unit_p,
-            w1_alphas=unit_p,
-            w2_alphas=unit_p,
-            representation=rep,
+        runtime = Bvt33Pair8kNativeTPMoE(
+            cpu_tensors,
+            meta_str,
+            layer=int(layer),
+            tp_rank=int(tp_rank),
+            world_size=int(world_size),
+            device=device,
+            topk=int(top_k),
+            hidden=int(hidden_size),
+            intermediate=int(local_intermediate_size),
+            gated=gated,
+            activation=activation,
+            swiglu_limit=clamp_val,
         )
-        prepared = dataclasses.replace(prepared, _impl=impl)
+        runtime.sidecar_manifest_sha256 = source.manifest_sha256
+        del cpu_tensors
 
-    _drop_page_cache(shard_path)
-    gc.collect()
+        # Persist remaining derived tiny tensors (LUT, gate_up_suh, down_svh) into CoreStorage.
+        for attr in runtime.persistent_tensors:
+            old_t = getattr(runtime, attr, None)
+            if isinstance(old_t, torch.Tensor) and old_t.is_cuda:
+                if int(old_t.data_ptr()) in persisted_ptrs:
+                    continue
+                pt = persistent_copy(old_t)
+                record_numeric_tensor(pt)
+                setattr(runtime, attr, pt)
+                del old_t
+
+        prepared = prepare_trellismx_bvt32_experts(
+            runtime,
+            meta_str,
+            top_k=int(top_k),
+            global_intermediate_size=int(global_intermediate_size),
+        )
+
+        impl = prepared._impl
+        rep = getattr(impl, "representation", None)
+        if rep is not None:
+            val = rep.value
+            unit_p = persistent_copy(val.w13_global_scale)
+            record_numeric_tensor(unit_p)
+            val = dataclasses.replace(val, w13_global_scale=unit_p, w2_global_scale=unit_p)
+            rep = dataclasses.replace(rep, value=val)
+            impl = dataclasses.replace(
+                impl,
+                a1_gscale=unit_p,
+                a2_gscale=unit_p,
+                w1_alphas=unit_p,
+                w2_alphas=unit_p,
+                representation=rep,
+            )
+            prepared = dataclasses.replace(prepared, _impl=impl)
+
+        _drop_page_cache(shard_path)
+        gc.collect()
     return prepared
